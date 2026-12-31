@@ -1,3 +1,4 @@
+#![windows_subsystem = "windows"]
 mod media;
 
 use media::{Cmd, Track};
