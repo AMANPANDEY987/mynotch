@@ -1,5 +1,4 @@
-cd %USERPROFILE%\mynotch
-notepad Cargo.toml
+
 [package]
 name = "mynotch"
 version = "0.2.0"
