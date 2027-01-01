@@ -23,6 +23,7 @@ features = [
 [dependencies.windows]
 version = "0.58"
 features = [
+    "ApplicationModel",
     "Foundation",
     "Foundation_Collections",
     "Graphics_Imaging",
