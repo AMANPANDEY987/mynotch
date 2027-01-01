@@ -4,6 +4,7 @@
 
 mod extras;
 mod media;
+mod notify;
 
 use media::{Cmd, Track};
 use std::{
@@ -290,6 +291,12 @@ unsafe fn draw(hwnd: HWND, dc: HDC, track: Option<&Track>) {
         text(hwnd, dc, &clock_text(), area(hwnd, 20.0, 6.0, 140.0, 32.0), 18.0, WHITE, DT_LEFT);
         text(hwnd, dc, &date_text(), area(hwnd, 140.0, 6.0, 400.0, 32.0), 13.0, GREY, DT_RIGHT);
         text(hwnd, dc, &extras::line(), area(hwnd, 20.0, 136.0, 400.0, 160.0), 12.0, GREY, DT_CENTER);
+                if let Some(n) = notify::current() {
+            text(hwnd, dc, &n.app, area(hwnd, 20.0, 44.0, 400.0, 64.0), 12.0, accent, DT_LEFT);
+            text(hwnd, dc, &n.title, area(hwnd, 20.0, 68.0, 400.0, 92.0), 16.0, WHITE, DT_LEFT);
+            text(hwnd, dc, &n.body, area(hwnd, 20.0, 94.0, 400.0, 118.0), 13.0, GREY, DT_LEFT);
+            return;
+        }
         let Some(t) = track else {
             text(hwnd, dc, "Nothing playing", area(hwnd, 0.0, 40.0, 420.0, 128.0), 14.0, GREY, DT_CENTER);
             return;
@@ -328,7 +335,7 @@ unsafe fn paint(hwnd: HWND) {
 
 /// Returns true if the click was on a media button.
 unsafe fn click_button(hwnd: HWND, x: i32, y: i32) -> bool {
-    if state().progress < 0.99 || TRACK.with(|t| t.borrow().is_none()) { return false; }
+      if state().progress < 0.99 || notify::current().is_some() || TRACK.with(|t| t.borrow().is_none()) { return false; }
     for (i, b) in BUTTONS.iter().enumerate() {
         let r = area(hwnd, b[0], b[1], b[2], b[3]);
         if x >= r.left && x < r.right && y >= r.top && y < r.bottom {
@@ -390,6 +397,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // Clock changed or PC woke up
         WM_TIMECHANGE => tick(hwnd),
         WM_POWERBROADCAST => { tick(hwnd); return 1; }
+                notify::MESSAGE => {
+            set_expanded(hwnd, true);
+            SetTimer(hwnd, 4, 5000, None);
+            InvalidateRect(hwnd, null(), 0);
+        }
+        WM_TIMER if wp == 4 => {
+            KillTimer(hwnd, 4);
+            notify::clear();
+            if !state().tracking { set_expanded(hwnd, false); }
+            InvalidateRect(hwnd, null(), 0);
+        }
         WM_MEDIA => {
             let new = *Box::from_raw(lp as *mut Option<Track>);
             let changed = TRACK.with(|t| {
@@ -469,6 +487,7 @@ fn main() {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         tray(hwnd, NIM_ADD);
         tick(hwnd);
+                notify::start(hwnd as isize);
 
         let target = hwnd as isize;
         let _ = MEDIA.set(media::start(move |track| {
