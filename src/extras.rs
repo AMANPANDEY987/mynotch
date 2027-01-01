@@ -1,5 +1,3 @@
-src/extras.rs (new file)
-Rust
 
 //! System stats and the notification access test.
 use std::cell::{Cell, RefCell};
