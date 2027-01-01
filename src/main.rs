@@ -1,4 +1,9 @@
+src/main.rs (replace all)
+Rust
+
 #![windows_subsystem = "windows"]
+
+mod extras;
 mod media;
 
 use media::{Cmd, Track};
@@ -29,6 +34,7 @@ const WM_MEDIA: u32 = WM_APP + 2;
 const MOUSE_LEAVE: u32 = 0x02A3; // WM_MOUSELEAVE
 const ANIM_TIMER: usize = 1;
 const CLOCK_TIMER: usize = 2;
+const STATS_TIMER: usize = 3;
 const ANIM_MS: f32 = 150.0;
 // Previous, play/pause, next: left, top, right, bottom (at 100% scaling)
 const BUTTONS: [[f32; 4]; 3] = [
@@ -143,7 +149,7 @@ unsafe fn area(hwnd: HWND, l: f32, t: f32, r: f32, b: f32) -> RECT {
 unsafe fn layout(hwnd: HWND) {
     let p = state().progress;
     let w = scale(hwnd, 170.0 + 250.0 * p);
-    let h = scale(hwnd, 26.0 + 114.0 * p);
+    let h = scale(hwnd, 26.0 + 142.0 * p);
     let r = scale(hwnd, 13.0);
     let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
     SetWindowPos(hwnd, HWND_TOPMOST, x, 0, w, h, SWP_NOACTIVATE);
@@ -159,6 +165,13 @@ unsafe fn set_expanded(hwnd: HWND, expanded: bool) {
         s.from = s.progress;
         s.start = GetTickCount64();
     });
+    // Stats are only measured while the notch is open.
+    if expanded {
+        extras::start();
+        SetTimer(hwnd, STATS_TIMER, 1000, None);
+    } else {
+        KillTimer(hwnd, STATS_TIMER);
+    }
     if state().animate {
         SetTimer(hwnd, ANIM_TIMER, 15, None);
     } else {
@@ -277,6 +290,7 @@ unsafe fn draw(hwnd: HWND, dc: HDC, track: Option<&Track>) {
     } else if s.progress >= 0.99 {
         text(hwnd, dc, &clock_text(), area(hwnd, 20.0, 6.0, 140.0, 32.0), 18.0, WHITE, DT_LEFT);
         text(hwnd, dc, &date_text(), area(hwnd, 140.0, 6.0, 400.0, 32.0), 13.0, GREY, DT_RIGHT);
+        text(hwnd, dc, &extras::line(), area(hwnd, 20.0, 136.0, 400.0, 160.0), 12.0, GREY, DT_CENTER);
         let Some(t) = track else {
             text(hwnd, dc, "Nothing playing", area(hwnd, 0.0, 40.0, 420.0, 128.0), 14.0, GREY, DT_CENTER);
             return;
@@ -338,6 +352,7 @@ unsafe fn menu(hwnd: HWND) {
     AppendMenuW(root, check(s.hover), 1, wide("Expand on hover").as_ptr());
     AppendMenuW(root, check(s.animate), 2, wide("Animations").as_ptr());
     AppendMenuW(root, MF_POPUP, colors as usize, wide("Accent colour").as_ptr());
+    AppendMenuW(root, MF_STRING, 4, wide("Test notification access").as_ptr());
     AppendMenuW(root, MF_SEPARATOR, 0, null());
     AppendMenuW(root, MF_STRING, 3, wide("Exit").as_ptr());
 
@@ -352,6 +367,7 @@ unsafe fn menu(hwnd: HWND) {
         1 => update(|s| s.hover = !s.hover),
         2 => update(|s| s.animate = !s.animate),
         3 => { DestroyWindow(hwnd); return; }
+        4 => { extras::test_notifications(); return; }
         10..=13 => {
             update(|s| s.accent = choice - 10);
             tray(hwnd, NIM_MODIFY);
@@ -368,6 +384,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ERASEBKGND => return 1,
         WM_TIMER if wp == ANIM_TIMER => animate(hwnd),
         WM_TIMER if wp == CLOCK_TIMER => tick(hwnd),
+        WM_TIMER if wp == STATS_TIMER => {
+            extras::refresh();
+            InvalidateRect(hwnd, null(), 0);
+        }
         // Clock changed or PC woke up
         WM_TIMECHANGE => tick(hwnd),
         WM_POWERBROADCAST => { tick(hwnd); return 1; }
