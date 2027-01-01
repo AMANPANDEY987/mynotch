@@ -1,5 +1,3 @@
-
-
 #![windows_subsystem = "windows"]
 
 mod extras;
@@ -9,7 +7,7 @@ mod notify;
 use media::{Cmd, Track};
 use std::{
     cell::{Cell, RefCell}, fs, path::PathBuf, ptr::{null, null_mut},
-    sync::{mpsc::Sender, OnceLock},
+    sync::{mpsc::Sender, Once, OnceLock},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -28,24 +26,29 @@ use windows_sys::Win32::{
     },
 };
 
-const APP: &str = "MyNotch"; // change to your app name
+const APP: &str = "MyNotch";
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_MEDIA: u32 = WM_APP + 2;
-const MOUSE_LEAVE: u32 = 0x02A3; // WM_MOUSELEAVE
+const MOUSE_LEAVE: u32 = 0x02A3;
 const ANIM_TIMER: usize = 1;
 const CLOCK_TIMER: usize = 2;
 const STATS_TIMER: usize = 3;
-const ANIM_MS: f32 = 150.0;
-// Previous, play/pause, next: left, top, right, bottom (at 100% scaling)
+const BANNER_TIMER: usize = 4;
+const ANIM_MS: f32 = 180.0;
+const NO_BUTTON: usize = 3;
+// Previous, play/pause, next: left, top, right, bottom
 const BUTTONS: [[f32; 4]; 3] = [
-    [114.0, 94.0, 158.0, 128.0],
-    [166.0, 94.0, 210.0, 128.0],
-    [218.0, 94.0, 262.0, 128.0],
+    [112.0, 92.0, 144.0, 124.0],
+    [156.0, 92.0, 188.0, 124.0],
+    [200.0, 92.0, 232.0, 124.0],
 ];
 
 const fn rgb(r: u32, g: u32, b: u32) -> u32 { r | (g << 8) | (b << 16) }
-const WHITE: u32 = rgb(255, 255, 255);
-const GREY: u32 = rgb(160, 160, 160);
+const BLACK: u32 = rgb(0, 0, 0);
+const CARD: u32 = rgb(20, 20, 23);
+const HOVER: u32 = rgb(50, 50, 56);
+const WHITE: u32 = rgb(245, 245, 247);
+const GREY: u32 = rgb(145, 145, 152);
 const ACCENTS: [(&str, u32); 4] = [
     ("Blue", rgb(76, 194, 255)),
     ("Green", rgb(80, 220, 130)),
@@ -58,9 +61,15 @@ struct State {
     hover: bool,
     animate: bool,
     accent: usize,
+    music: bool,
+    stats: bool,
+    notices: bool,
+    hide: bool,
+    seconds: u32,
+    hot: usize,
     expanded: bool,
     tracking: bool,
-    progress: f32, // 0 = collapsed, 1 = expanded
+    progress: f32,
     from: f32,
     start: u64,
     taskbar_msg: u32,
@@ -68,12 +77,14 @@ struct State {
 
 thread_local! {
     static STATE: Cell<State> = const { Cell::new(State {
-        hover: true, animate: true, accent: 0, expanded: false, tracking: false,
+        hover: true, animate: true, accent: 0, music: true, stats: true, notices: true,
+        hide: false, seconds: 5, hot: NO_BUTTON, expanded: false, tracking: false,
         progress: 0.0, from: 0.0, start: 0, taskbar_msg: 0,
     }) };
     static TRACK: RefCell<Option<Track>> = const { RefCell::new(None) };
 }
 static MEDIA: OnceLock<Sender<Cmd>> = OnceLock::new();
+static NOTIFY: Once = Once::new();
 
 fn state() -> State { STATE.with(|c| c.get()) }
 fn update(f: impl FnOnce(&mut State)) {
@@ -88,14 +99,20 @@ fn settings_path() -> Option<PathBuf> {
 fn load_settings() {
     let Some(text) = settings_path().and_then(|p| fs::read_to_string(p).ok()) else { return };
     for line in text.lines() {
-        match line.split_once('=') {
-            Some(("hover", v)) => update(|s| s.hover = v == "1"),
-            Some(("animate", v)) => update(|s| s.animate = v == "1"),
-            Some(("accent", v)) => update(|s| {
-                s.accent = v.parse::<usize>().unwrap_or(0).min(ACCENTS.len() - 1)
-            }),
+        let Some((key, v)) = line.split_once('=') else { continue };
+        let on = v == "1";
+        let number = v.parse::<u32>().unwrap_or(0);
+        update(|s| match key {
+            "hover" => s.hover = on,
+            "animate" => s.animate = on,
+            "music" => s.music = on,
+            "stats" => s.stats = on,
+            "notices" => s.notices = on,
+            "hide" => s.hide = on,
+            "seconds" => s.seconds = number.clamp(3, 8),
+            "accent" => s.accent = (number as usize).min(ACCENTS.len() - 1),
             _ => {}
-        }
+        });
     }
 }
 
@@ -104,10 +121,11 @@ fn save_settings() {
     let s = state();
     if let Some(dir) = path.parent() { let _ = fs::create_dir_all(dir); }
     let _ = fs::write(path, format!(
-        "hover={}\nanimate={}\naccent={}\n", s.hover as u8, s.animate as u8, s.accent));
+        "hover={}\nanimate={}\naccent={}\nmusic={}\nstats={}\nnotices={}\nhide={}\nseconds={}\n",
+        s.hover as u8, s.animate as u8, s.accent, s.music as u8, s.stats as u8,
+        s.notices as u8, s.hide as u8, s.seconds));
 }
 
-/// Adds, updates or removes the tray icon. The icon is drawn in code.
 unsafe fn tray(hwnd: HWND, action: u32) {
     let color = ACCENTS[state().accent].1;
     let mut pixels = [0u8; 32 * 32 * 4];
@@ -145,17 +163,44 @@ unsafe fn area(hwnd: HWND, l: f32, t: f32, r: f32, b: f32) -> RECT {
     RECT { left: scale(hwnd, l), top: scale(hwnd, t), right: scale(hwnd, r), bottom: scale(hwnd, b) }
 }
 
-/// Sizes and centres the notch at the top of the primary screen.
+fn full_height() -> f32 {
+    let s = state();
+    let mut h = 44.0;
+    if s.music || notify::current().is_some() { h += 92.0; }
+    if s.stats { h += 36.0; }
+    h
+}
+
 unsafe fn layout(hwnd: HWND) {
     let p = state().progress;
     let w = scale(hwnd, 170.0 + 250.0 * p);
-    let h = scale(hwnd, 26.0 + 142.0 * p);
-    let r = scale(hwnd, 13.0);
+    let h = scale(hwnd, 28.0 + (full_height() - 28.0) * p);
+    let r = scale(hwnd, 14.0 + 8.0 * p);
     let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
     SetWindowPos(hwnd, HWND_TOPMOST, x, 0, w, h, SWP_NOACTIVATE);
     let region = CreateRoundRectRgn(0, -r * 2, w + 1, h + 1, r * 2, r * 2);
     SetWindowRgn(hwnd, region, 1);
     InvalidateRect(hwnd, null(), 0);
+}
+
+unsafe fn start_stats(hwnd: HWND) {
+    extras::start();
+    SetTimer(hwnd, STATS_TIMER, 1000, None);
+}
+
+unsafe fn start_media(hwnd: HWND) {
+    if MEDIA.get().is_some() { return; }
+    let target = hwnd as isize;
+    let _ = MEDIA.set(media::start(move |track| {
+        let data = Box::into_raw(Box::new(track));
+        if PostMessageW(target as HWND, WM_MEDIA, 0, data as LPARAM) == 0 {
+            drop(Box::from_raw(data));
+        }
+    }));
+}
+
+fn start_notices(hwnd: HWND) {
+    NOTIFY.call_once(|| notify::start(hwnd as isize));
 }
 
 unsafe fn set_expanded(hwnd: HWND, expanded: bool) {
@@ -165,10 +210,8 @@ unsafe fn set_expanded(hwnd: HWND, expanded: bool) {
         s.from = s.progress;
         s.start = GetTickCount64();
     });
-    // Stats are only measured while the notch is open.
-    if expanded {
-        extras::start();
-        SetTimer(hwnd, STATS_TIMER, 1000, None);
+    if expanded && state().stats {
+        start_stats(hwnd);
     } else {
         KillTimer(hwnd, STATS_TIMER);
     }
@@ -191,7 +234,6 @@ unsafe fn animate(hwnd: HWND) {
     layout(hwnd);
 }
 
-/// Redraws the clock and sleeps until the next minute begins.
 unsafe fn tick(hwnd: HWND) {
     let mut now: SYSTEMTIME = std::mem::zeroed();
     GetLocalTime(&mut now);
@@ -218,10 +260,11 @@ fn date_text() -> String {
 }
 
 unsafe fn text(hwnd: HWND, dc: HDC, value: &str, mut rect: RECT, size: f32, color: u32, align: u32) {
+    let weight = if size >= 14.0 { 600 } else { 400 };
     let font = CreateFontW(
-        -scale(hwnd, size), 0, 0, 0, 400, 0, 0, 0,
+        -scale(hwnd, size), 0, 0, 0, weight, 0, 0, 0,
         DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_QUALITY as u32, 0, wide("Segoe UI").as_ptr());
+        ANTIALIASED_QUALITY as u32, 0, wide("Segoe UI").as_ptr());
     let old = SelectObject(dc, font);
     SetTextColor(dc, color);
     DrawTextW(dc, wide(value).as_ptr(), -1, &mut rect,
@@ -230,86 +273,143 @@ unsafe fn text(hwnd: HWND, dc: HDC, value: &str, mut rect: RECT, size: f32, colo
     DeleteObject(font);
 }
 
-unsafe fn picture(dc: HDC, pixels: &[u8], to: RECT) {
-    let size = media::ART as i32;
-    if pixels.len() != (size * size * 4) as usize { return; }
-    let mut info: BITMAPINFO = std::mem::zeroed();
-    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    info.bmiHeader.biWidth = size;
-    info.bmiHeader.biHeight = -size; // top row first
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    SetStretchBltMode(dc, HALFTONE);
-    SetBrushOrgEx(dc, 0, 0, null_mut());
-    StretchDIBits(dc, to.left, to.top, to.right - to.left, to.bottom - to.top,
-        0, 0, size, size, pixels.as_ptr().cast(), &info, DIB_RGB_COLORS, SRCCOPY);
-}
-
-/// Fills a shape whose points are offsets from a centre point.
-unsafe fn shape(hwnd: HWND, dc: HDC, centre: (f32, f32), points: &[(f32, f32)]) {
-    let p: Vec<POINT> = points.iter()
-        .map(|&(x, y)| POINT { x: scale(hwnd, centre.0 + x), y: scale(hwnd, centre.1 + y) })
-        .collect();
-    Polygon(dc, p.as_ptr(), p.len() as i32);
-}
-
-unsafe fn controls(hwnd: HWND, dc: HDC, playing: bool) {
-    let brush = CreateSolidBrush(ACCENTS[state().accent].1);
+unsafe fn rounded(hwnd: HWND, dc: HDC, r: RECT, radius: f32, color: u32) {
+    let brush = CreateSolidBrush(color);
     let old_brush = SelectObject(dc, brush);
     let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-    let c = BUTTONS.map(|b| ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0));
-
-    shape(hwnd, dc, c[0], &[(-9.0, -8.0), (-5.0, -8.0), (-5.0, 8.0), (-9.0, 8.0)]);
-    shape(hwnd, dc, c[0], &[(8.0, -8.0), (8.0, 8.0), (-4.0, 0.0)]);
-    if playing {
-        shape(hwnd, dc, c[1], &[(-7.0, -9.0), (-2.0, -9.0), (-2.0, 9.0), (-7.0, 9.0)]);
-        shape(hwnd, dc, c[1], &[(3.0, -9.0), (8.0, -9.0), (8.0, 9.0), (3.0, 9.0)]);
-    } else {
-        shape(hwnd, dc, c[1], &[(-6.0, -10.0), (10.0, 0.0), (-6.0, 10.0)]);
-    }
-    shape(hwnd, dc, c[2], &[(-8.0, -8.0), (4.0, 0.0), (-8.0, 8.0)]);
-    shape(hwnd, dc, c[2], &[(5.0, -8.0), (9.0, -8.0), (9.0, 8.0), (5.0, 8.0)]);
-
+    let d = scale(hwnd, radius * 2.0);
+    RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, d, d);
     SelectObject(dc, old_pen);
     SelectObject(dc, old_brush);
     DeleteObject(brush);
 }
 
+unsafe fn picture(hwnd: HWND, dc: HDC, pixels: &[u8], to: RECT, radius: f32) {
+    let size = media::ART as i32;
+    if pixels.len() != (size * size * 4) as usize { return; }
+    let mut info: BITMAPINFO = std::mem::zeroed();
+    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = size;
+    info.bmiHeader.biHeight = -size;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    let d = scale(hwnd, radius * 2.0);
+    let clip = CreateRoundRectRgn(to.left, to.top, to.right + 1, to.bottom + 1, d, d);
+    SelectClipRgn(dc, clip);
+    SetStretchBltMode(dc, HALFTONE);
+    SetBrushOrgEx(dc, 0, 0, null_mut());
+    StretchDIBits(dc, to.left, to.top, to.right - to.left, to.bottom - to.top,
+        0, 0, size, size, pixels.as_ptr().cast(), &info, DIB_RGB_COLORS, SRCCOPY);
+    SelectClipRgn(dc, null_mut());
+    DeleteObject(clip);
+}
+
+unsafe fn shape(hwnd: HWND, dc: HDC, centre: (f32, f32), points: &[(f32, f32)], color: u32) {
+    let p: Vec<POINT> = points.iter()
+        .map(|&(x, y)| POINT { x: scale(hwnd, centre.0 + x), y: scale(hwnd, centre.1 + y) })
+        .collect();
+    let brush = CreateSolidBrush(color);
+    let old_brush = SelectObject(dc, brush);
+    let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    Polygon(dc, p.as_ptr(), p.len() as i32);
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+    DeleteObject(brush);
+}
+
+unsafe fn controls(hwnd: HWND, dc: HDC, playing: bool) {
+    let s = state();
+    let accent = ACCENTS[s.accent].1;
+    for (i, b) in BUTTONS.iter().enumerate() {
+        let back = if i == 1 {
+            if s.hot == 1 { WHITE } else { accent }
+        } else if s.hot == i { HOVER } else { CARD };
+        rounded(hwnd, dc, area(hwnd, b[0], b[1], b[2], b[3]), 16.0, back);
+    }
+    let c = BUTTONS.map(|b| ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0));
+    shape(hwnd, dc, c[0], &[(-6.0, -6.0), (-4.0, -6.0), (-4.0, 6.0), (-6.0, 6.0)], WHITE);
+    shape(hwnd, dc, c[0], &[(6.0, -6.0), (6.0, 6.0), (-3.0, 0.0)], WHITE);
+    if playing {
+        shape(hwnd, dc, c[1], &[(-5.0, -6.0), (-2.0, -6.0), (-2.0, 6.0), (-5.0, 6.0)], BLACK);
+        shape(hwnd, dc, c[1], &[(2.0, -6.0), (5.0, -6.0), (5.0, 6.0), (2.0, 6.0)], BLACK);
+    } else {
+        shape(hwnd, dc, c[1], &[(-4.0, -7.0), (7.0, 0.0), (-4.0, 7.0)], BLACK);
+    }
+    shape(hwnd, dc, c[2], &[(-6.0, -6.0), (3.0, 0.0), (-6.0, 6.0)], WHITE);
+    shape(hwnd, dc, c[2], &[(4.0, -6.0), (6.0, -6.0), (6.0, 6.0), (4.0, 6.0)], WHITE);
+}
+
+unsafe fn stats(hwnd: HWND, dc: HDC, y: f32) {
+    let line = extras::line();
+    let parts: Vec<&str> = line.split("     ").collect();
+    if parts.len() < 3 { return; }
+    for (i, x) in [20.0f32, 154.0].iter().enumerate() {
+        let x = *x;
+        let mut words = parts[i].split_whitespace();
+        let label = words.next().unwrap_or("");
+        let value = words.next().unwrap_or("");
+        let percent = value.trim_end_matches('%').parse::<f32>().unwrap_or(0.0).min(100.0);
+        text(hwnd, dc, label, area(hwnd, x, y, x + 112.0, y + 16.0), 12.0, GREY, DT_LEFT);
+        text(hwnd, dc, value, area(hwnd, x, y, x + 112.0, y + 16.0), 12.0, WHITE, DT_RIGHT);
+        rounded(hwnd, dc, area(hwnd, x, y + 20.0, x + 112.0, y + 24.0), 2.0, HOVER);
+        if percent > 0.0 {
+            let end = x + (112.0 * percent / 100.0).max(4.0);
+            rounded(hwnd, dc, area(hwnd, x, y + 20.0, end, y + 24.0), 2.0, ACCENTS[state().accent].1);
+        }
+    }
+    text(hwnd, dc, parts[2], area(hwnd, 286.0, y, 400.0, y + 24.0), 12.0, GREY, DT_RIGHT);
+}
+
 unsafe fn draw(hwnd: HWND, dc: HDC, track: Option<&Track>) {
     let s = state();
     let accent = ACCENTS[s.accent].1;
+    let track = track.filter(|_| s.music);
     if s.progress <= 0.01 {
-        text(hwnd, dc, &clock_text(), area(hwnd, 0.0, 0.0, 170.0, 26.0), 14.0, WHITE, DT_CENTER);
+        text(hwnd, dc, &clock_text(), area(hwnd, 0.0, 0.0, 170.0, 28.0), 14.0, WHITE, DT_CENTER);
         if let Some(t) = track {
-            if let Some(art) = &t.art { picture(dc, art, area(hwnd, 12.0, 3.0, 32.0, 23.0)); }
+            if let Some(art) = &t.art { picture(hwnd, dc, art, area(hwnd, 12.0, 4.0, 32.0, 24.0), 6.0); }
             if t.playing {
-                text(hwnd, dc, "●", area(hwnd, 138.0, 0.0, 158.0, 24.0), 11.0, accent, DT_CENTER);
+                rounded(hwnd, dc, area(hwnd, 148.0, 11.0, 154.0, 17.0), 3.0, accent);
             }
         }
-    } else if s.progress >= 0.99 {
-        text(hwnd, dc, &clock_text(), area(hwnd, 20.0, 6.0, 140.0, 32.0), 18.0, WHITE, DT_LEFT);
-        text(hwnd, dc, &date_text(), area(hwnd, 140.0, 6.0, 400.0, 32.0), 13.0, GREY, DT_RIGHT);
-        text(hwnd, dc, &extras::line(), area(hwnd, 20.0, 136.0, 400.0, 160.0), 12.0, GREY, DT_CENTER);
-                if let Some(n) = notify::current() {
-            text(hwnd, dc, &n.app, area(hwnd, 20.0, 44.0, 400.0, 64.0), 12.0, accent, DT_LEFT);
-            text(hwnd, dc, &n.title, area(hwnd, 20.0, 68.0, 400.0, 92.0), 16.0, WHITE, DT_LEFT);
-            text(hwnd, dc, &n.body, area(hwnd, 20.0, 94.0, 400.0, 118.0), 13.0, GREY, DT_LEFT);
-            return;
-        }
-        let Some(t) = track else {
-            text(hwnd, dc, "Nothing playing", area(hwnd, 0.0, 40.0, 420.0, 128.0), 14.0, GREY, DT_CENTER);
-            return;
-        };
-        let art_area = area(hwnd, 20.0, 46.0, 100.0, 126.0);
-        match &t.art {
-            Some(art) => picture(dc, art, art_area),
-            None => text(hwnd, dc, "♪", art_area, 36.0, accent, DT_CENTER),
-        }
-        text(hwnd, dc, &t.title, area(hwnd, 114.0, 44.0, 400.0, 68.0), 16.0, WHITE, DT_LEFT);
-        text(hwnd, dc, &t.artist, area(hwnd, 114.0, 68.0, 400.0, 90.0), 13.0, GREY, DT_LEFT);
-        controls(hwnd, dc, t.playing);
+        return;
     }
+    if s.progress < 0.99 { return; }
+
+    text(hwnd, dc, &clock_text(), area(hwnd, 20.0, 8.0, 140.0, 34.0), 19.0, WHITE, DT_LEFT);
+    text(hwnd, dc, &date_text(), area(hwnd, 140.0, 8.0, 400.0, 34.0), 12.0, GREY, DT_RIGHT);
+
+    let toast = notify::current();
+    let card = s.music || toast.is_some();
+    if s.stats { stats(hwnd, dc, if card { 138.0 } else { 44.0 }); }
+    if !card { return; }
+    rounded(hwnd, dc, area(hwnd, 12.0, 40.0, 408.0, 130.0), 16.0, CARD);
+
+    if let Some(n) = toast {
+        let (title, body) = if s.hide {
+            ("New notification".to_string(), "Text hidden".to_string())
+        } else {
+            (n.title, n.body)
+        };
+        rounded(hwnd, dc, area(hwnd, 22.0, 52.0, 26.0, 118.0), 2.0, accent);
+        text(hwnd, dc, &n.app, area(hwnd, 38.0, 48.0, 396.0, 68.0), 12.0, accent, DT_LEFT);
+        text(hwnd, dc, &title, area(hwnd, 38.0, 70.0, 396.0, 96.0), 15.0, WHITE, DT_LEFT);
+        text(hwnd, dc, &body, area(hwnd, 38.0, 98.0, 396.0, 120.0), 12.0, GREY, DT_LEFT);
+        return;
+    }
+    let Some(t) = track else {
+        text(hwnd, dc, "Nothing playing", area(hwnd, 12.0, 40.0, 408.0, 130.0), 14.0, GREY, DT_CENTER);
+        return;
+    };
+    let art_area = area(hwnd, 22.0, 49.0, 94.0, 121.0);
+    match &t.art {
+        Some(art) => picture(hwnd, dc, art, art_area, 12.0),
+        None => text(hwnd, dc, "♪", art_area, 34.0, accent, DT_CENTER),
+    }
+    text(hwnd, dc, &t.title, area(hwnd, 112.0, 48.0, 396.0, 70.0), 15.0, WHITE, DT_LEFT);
+    text(hwnd, dc, &t.artist, area(hwnd, 112.0, 70.0, 396.0, 89.0), 12.0, GREY, DT_LEFT);
+    controls(hwnd, dc, t.playing);
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -317,15 +417,12 @@ unsafe fn paint(hwnd: HWND) {
     let screen = BeginPaint(hwnd, &mut ps);
     let mut rc: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut rc);
-
     let dc = CreateCompatibleDC(screen);
     let bitmap = CreateCompatibleBitmap(screen, rc.right, rc.bottom);
     let old_bitmap = SelectObject(dc, bitmap);
     FillRect(dc, &rc, GetStockObject(BLACK_BRUSH));
     SetBkMode(dc, TRANSPARENT as i32);
-
     TRACK.with(|t| draw(hwnd, dc, t.borrow().as_ref()));
-
     BitBlt(screen, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old_bitmap);
     DeleteObject(bitmap);
@@ -333,18 +430,15 @@ unsafe fn paint(hwnd: HWND) {
     EndPaint(hwnd, &ps);
 }
 
-/// Returns true if the click was on a media button.
-unsafe fn click_button(hwnd: HWND, x: i32, y: i32) -> bool {
-      if state().progress < 0.99 || notify::current().is_some() || TRACK.with(|t| t.borrow().is_none()) { return false; }
+unsafe fn button_at(hwnd: HWND, x: i32, y: i32) -> usize {
+    let s = state();
+    if !s.music || s.progress < 0.99 || notify::current().is_some()
+        || TRACK.with(|t| t.borrow().is_none()) { return NO_BUTTON; }
     for (i, b) in BUTTONS.iter().enumerate() {
         let r = area(hwnd, b[0], b[1], b[2], b[3]);
-        if x >= r.left && x < r.right && y >= r.top && y < r.bottom {
-            let cmd = match i { 0 => Cmd::Previous, 1 => Cmd::PlayPause, _ => Cmd::Next };
-            if let Some(sender) = MEDIA.get() { let _ = sender.send(cmd); }
-            return true;
-        }
+        if x >= r.left && x < r.right && y >= r.top && y < r.bottom { return i; }
     }
-    false
+    NO_BUTTON
 }
 
 unsafe fn menu(hwnd: HWND) {
@@ -352,9 +446,19 @@ unsafe fn menu(hwnd: HWND) {
     let check = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
     let root = CreatePopupMenu();
     let colors = CreatePopupMenu();
+    let times = CreatePopupMenu();
     for (i, (name, _)) in ACCENTS.iter().enumerate() {
         AppendMenuW(colors, check(s.accent == i), 10 + i, wide(name).as_ptr());
     }
+    for (i, sec) in [3u32, 5, 8].iter().enumerate() {
+        AppendMenuW(times, check(s.seconds == *sec), 20 + i, wide(&format!("{sec} seconds")).as_ptr());
+    }
+    AppendMenuW(root, check(s.music), 5, wide("Music").as_ptr());
+    AppendMenuW(root, check(s.stats), 6, wide("System stats").as_ptr());
+    AppendMenuW(root, check(s.notices), 7, wide("Notifications").as_ptr());
+    AppendMenuW(root, check(s.hide), 8, wide("Hide notification text").as_ptr());
+    AppendMenuW(root, MF_POPUP, times as usize, wide("Banner time").as_ptr());
+    AppendMenuW(root, MF_SEPARATOR, 0, null());
     AppendMenuW(root, check(s.hover), 1, wide("Expand on hover").as_ptr());
     AppendMenuW(root, check(s.animate), 2, wide("Animations").as_ptr());
     AppendMenuW(root, MF_POPUP, colors as usize, wide("Accent colour").as_ptr());
@@ -374,17 +478,34 @@ unsafe fn menu(hwnd: HWND) {
         2 => update(|s| s.animate = !s.animate),
         3 => { DestroyWindow(hwnd); return; }
         4 => { extras::test_notifications(); return; }
+        5 => {
+            update(|s| s.music = !s.music);
+            if state().music { start_media(hwnd); }
+        }
+        6 => {
+            update(|s| s.stats = !s.stats);
+            if state().stats && state().expanded { start_stats(hwnd); }
+            else { KillTimer(hwnd, STATS_TIMER); }
+        }
+        7 => {
+            update(|s| s.notices = !s.notices);
+            if state().notices { start_notices(hwnd); } else { notify::clear(); }
+        }
+        8 => update(|s| s.hide = !s.hide),
         10..=13 => {
             update(|s| s.accent = choice - 10);
             tray(hwnd, NIM_MODIFY);
-            InvalidateRect(hwnd, null(), 0);
         }
+        20..=22 => update(|s| s.seconds = [3, 5, 8][choice - 20]),
         _ => return,
     }
+    layout(hwnd);
     save_settings();
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let x = (lp & 0xFFFF) as i16 as i32;
+    let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
     match msg {
         WM_PAINT => paint(hwnd),
         WM_ERASEBKGND => return 1,
@@ -394,19 +515,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             extras::refresh();
             InvalidateRect(hwnd, null(), 0);
         }
-        // Clock changed or PC woke up
-        WM_TIMECHANGE => tick(hwnd),
-        WM_POWERBROADCAST => { tick(hwnd); return 1; }
-                notify::MESSAGE => {
-            set_expanded(hwnd, true);
-            SetTimer(hwnd, 4, 5000, None);
-            InvalidateRect(hwnd, null(), 0);
-        }
-        WM_TIMER if wp == 4 => {
-            KillTimer(hwnd, 4);
+        WM_TIMER if wp == BANNER_TIMER => {
+            KillTimer(hwnd, BANNER_TIMER);
             notify::clear();
             if !state().tracking { set_expanded(hwnd, false); }
-            InvalidateRect(hwnd, null(), 0);
+            layout(hwnd);
+        }
+        WM_TIMECHANGE => tick(hwnd),
+        WM_POWERBROADCAST => { tick(hwnd); return 1; }
+        notify::MESSAGE => {
+            if state().notices {
+                set_expanded(hwnd, true);
+                SetTimer(hwnd, BANNER_TIMER, state().seconds * 1000, None);
+                layout(hwnd);
+            } else {
+                notify::clear();
+            }
         }
         WM_MEDIA => {
             let new = *Box::from_raw(lp as *mut Option<Track>);
@@ -429,17 +553,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 update(|s| s.tracking = true);
                 if state().hover { set_expanded(hwnd, true); }
             }
+            let hot = button_at(hwnd, x, y);
+            if hot != state().hot {
+                update(|s| s.hot = hot);
+                InvalidateRect(hwnd, null(), 0);
+            }
         }
         MOUSE_LEAVE => {
-            update(|s| s.tracking = false);
+            update(|s| { s.tracking = false; s.hot = NO_BUTTON; });
             set_expanded(hwnd, false);
         }
         WM_LBUTTONUP => {
-            let x = (lp & 0xFFFF) as i16 as i32;
-            let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
-            if !click_button(hwnd, x, y) {
+            let button = button_at(hwnd, x, y);
+            if button == NO_BUTTON {
                 let s = state();
                 set_expanded(hwnd, s.hover || !s.expanded);
+            } else {
+                let cmd = match button { 0 => Cmd::Previous, 1 => Cmd::PlayPause, _ => Cmd::Next };
+                if let Some(sender) = MEDIA.get() { let _ = sender.send(cmd); }
             }
         }
         WM_RBUTTONUP => menu(hwnd),
@@ -487,15 +618,8 @@ fn main() {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         tray(hwnd, NIM_ADD);
         tick(hwnd);
-                notify::start(hwnd as isize);
-
-        let target = hwnd as isize;
-        let _ = MEDIA.set(media::start(move |track| {
-            let data = Box::into_raw(Box::new(track));
-            if PostMessageW(target as HWND, WM_MEDIA, 0, data as LPARAM) == 0 {
-                drop(Box::from_raw(data));
-            }
-        }));
+        if state().notices { start_notices(hwnd); }
+        if state().music { start_media(hwnd); }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
