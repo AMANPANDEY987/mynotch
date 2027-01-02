@@ -803,11 +803,11 @@ fn main() {
         update(|s| s.taskbar_msg = message);
 
         let hwnd = CreateWindowExW(
-                        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class_name.as_ptr(), wide(APP).as_ptr(), WS_POPUP,
             0, 0, 0, 0, null_mut(), null_mut(), instance, null());
         if hwnd.is_null() { return; }
-                SetLayeredWindowAttributes(hwnd, 0, 190, LWA_ALPHA);
+                
 
         layout(hwnd);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
