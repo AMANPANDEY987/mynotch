@@ -3,6 +3,7 @@
 mod extras;
 mod media;
 mod notify;
+mod eyes;
 
 use media::{Cmd, Track};
 use std::{
@@ -366,6 +367,7 @@ unsafe fn draw(hwnd: HWND, dc: HDC, track: Option<&Track>) {
     let accent = ACCENTS[s.accent].1;
     let track = track.filter(|_| s.music);
     if s.progress <= 0.01 {
+                if eyes::visible() { eyes::draw(hwnd, dc); return; }
         text(hwnd, dc, &clock_text(), area(hwnd, 0.0, 0.0, 170.0, 28.0), 14.0, WHITE, DT_CENTER);
         if let Some(t) = track {
             if let Some(art) = &t.art { picture(hwnd, dc, art, area(hwnd, 12.0, 4.0, 32.0, 24.0), 6.0); }
@@ -508,6 +510,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
     match msg {
         WM_PAINT => paint(hwnd),
+                WM_TIMER if wp == eyes::TIMER => eyes::tick(hwnd),
         WM_ERASEBKGND => return 1,
         WM_TIMER if wp == ANIM_TIMER => animate(hwnd),
         WM_TIMER if wp == CLOCK_TIMER => tick(hwnd),
@@ -616,6 +619,7 @@ fn main() {
 
         layout(hwnd);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                eyes::start(hwnd);
         tray(hwnd, NIM_ADD);
         tick(hwnd);
         if state().notices { start_notices(hwnd); }
