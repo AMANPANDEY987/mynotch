@@ -666,7 +666,33 @@ unsafe fn menu(hwnd: HWND) {
     layout(hwnd);
     save_settings();
 }
-
+/// Hides the notch in full screen until the pointer touches the top.
+unsafe fn full_screen_check(hwnd: HWND) {
+    let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let front = GetForegroundWindow();
+    let mut full = false;
+    if !front.is_null() && front != hwnd && IsIconic(front) == 0 {
+        let mut name = [0u16; 64];
+        let n = GetClassNameW(front, name.as_mut_ptr(), 64).max(0) as usize;
+        let class = String::from_utf16_lossy(&name[..n]);
+        let mut r: RECT = std::mem::zeroed();
+        GetWindowRect(front, &mut r);
+        // A maximised window still has a title bar, a full screen one does not.
+        let titled = GetWindowLongW(front, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION;
+        full = !titled && !["Progman", "WorkerW"].contains(&class.as_str())
+            && r.left <= 0 && r.top <= 0 && r.right >= sw && r.bottom >= sh;
+    }
+    let shown = IsWindowVisible(hwnd) != 0;
+    let mut p = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut p);
+    let reach = if shown { scale(hwnd, 30.0) } else { 1 };
+    let at_top = (p.x - sw / 2).abs() < scale(hwnd, 100.0) && p.y <= reach;
+    let s = state();
+    let want = !full || at_top || s.tracking || s.expanded || s.progress > 0.0;
+    if want != shown {
+        ShowWindow(hwnd, if want { SW_SHOWNOACTIVATE } else { SW_HIDE });
+    }
+}
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let x = (lp & 0xFFFF) as i16 as i32;
     let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
@@ -675,7 +701,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ERASEBKGND => return 1,
         WM_TIMER if wp == ANIM_TIMER => animate(hwnd),
         WM_TIMER if wp == CLOCK_TIMER => tick(hwnd),
-        WM_TIMER if wp == eyes::TIMER => eyes::tick(hwnd, state().sleep as u64 * 1000),
+        WM_TIMER if wp == eyes::TIMER => {             full_screen_check(hwnd);             eyes::tick(hwnd, state().sleep as u64 * 1000);         }
         WM_TIMER if wp == STUDY_TIMER => study_tick(hwnd),
         WM_TIMER if wp == RAM_TIMER => check_ram(hwnd, false),
         WM_TIMER if wp == STATS_TIMER => {
