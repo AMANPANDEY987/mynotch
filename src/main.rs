@@ -755,6 +755,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if button == NO_BUTTON {
                 let s = state();
                 set_expanded(hwnd, s.hover || !s.expanded);
+                            } else if button >= quick::FIRST {
+                quick::press(hwnd, button - quick::FIRST);
             } else if button >= CLIP_BUTTON {
                 let value = CLIPS.with(|c| c.borrow().get(button - CLIP_BUTTON).cloned());
                 if let Some(value) = value { tools::write_clipboard(hwnd, &value); }
@@ -763,6 +765,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(sender) = MEDIA.get() { let _ = sender.send(cmd); }
             }
         }
+                WM_MOUSEWHEEL => quick::wheel(state().hot, ((wp >> 16) & 0xFFFF) as u16 as i16 > 0),
         WM_RBUTTONUP => menu(hwnd),
         WM_TRAY => {
             if lp as u32 == WM_LBUTTONUP || lp as u32 == WM_RBUTTONUP { menu(hwnd); }
@@ -800,10 +803,11 @@ fn main() {
         update(|s| s.taskbar_msg = message);
 
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class_name.as_ptr(), wide(APP).as_ptr(), WS_POPUP,
             0, 0, 0, 0, null_mut(), null_mut(), instance, null());
         if hwnd.is_null() { return; }
+                SetLayeredWindowAttributes(hwnd, 0, 190, LWA_ALPHA);
 
         layout(hwnd);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
