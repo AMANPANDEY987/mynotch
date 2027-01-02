@@ -4,6 +4,7 @@ mod extras;
 mod eyes;
 mod media;
 mod notify;
+mod quick;
 mod tools;
 
 use media::{Cmd, Track};
@@ -205,7 +206,7 @@ fn clip_top() -> f32 {
 }
 
 fn full_height() -> f32 {
-    clip_top() + clip_count() as f32 * 26.0 + if clip_count() > 0 { 4.0 } else { 0.0 }
+        clip_top() + clip_count() as f32 * 26.0 + if clip_count() > 0 { 4.0 } else { 0.0 } + 34.0
 }
 
 unsafe fn layout(hwnd: HWND) {
@@ -507,6 +508,7 @@ unsafe fn draw(hwnd: HWND, dc: HDC, track: Option<&Track>) {
     text(hwnd, dc, &right, area(hwnd, 140.0, 8.0, 400.0, 34.0), 12.0, GREY, DT_RIGHT);
     if s.stats { stats(hwnd, dc, if has_card() { 138.0 } else { 44.0 }); }
     clip_list(hwnd, dc);
+        quick::draw(hwnd, dc, full_height() - 34.0, s.hot);
     if !has_card() { return; }
     rounded(hwnd, dc, area(hwnd, 12.0, 40.0, 408.0, 130.0), 16.0, CARD);
 
@@ -557,6 +559,9 @@ unsafe fn inside(hwnd: HWND, x: i32, y: i32, r: [f32; 4]) -> bool {
 unsafe fn button_at(hwnd: HWND, x: i32, y: i32) -> usize {
     let s = state();
     if s.progress < 0.99 { return NO_BUTTON; }
+        for i in 0..4 {
+        if inside(hwnd, x, y, quick::rect(i, full_height() - 34.0)) { return quick::FIRST + i; }
+    }
     let top = clip_top();
     for i in 0..clip_count() {
         let row = top + i as f32 * 26.0;
